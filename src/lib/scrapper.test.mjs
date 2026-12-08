@@ -7,39 +7,39 @@ import { getLessons } from "./scrapper.ts";
 
 const realFetch = globalThis.fetch;
 const realCwd = process.cwd();
-let requestedUrls;
+let requests;
 
-function lessonHtml({ date = "2026_12_08", block = "block1", info = "AM1 - (w) - Kowalski" } = {}) {
-  return `<div class="lesson"><span class="date">${date}</span><span class="block_id">${block}</span><span class="name">AM1 w 100 S</span><span class="info">${info}</span></div>`;
-}
+const event = {
+  date: "2026-12-10",
+  start: "08:00",
+  end: "09:35",
+  subject: "Grafika komputerowa",
+  type: "wykład",
+  teacher: "Kowalski Jan",
+  room: "317 S",
+  color: "#CD5C5C",
+};
 
-function respondWith(body, status = 200) {
-  globalThis.fetch = async (url) => {
-    requestedUrls.push(String(url));
-    return new Response(body, { status });
+function serve(handler) {
+  globalThis.fetch = async (url, init) => {
+    const headers = new Headers(init?.headers);
+    requests.push({ url: String(url), userAgent: headers.get("User-Agent"), ifNoneMatch: headers.get("If-None-Match") });
+    return handler(String(url), headers);
   };
 }
 
-function writeCache(id, lessons, ageMs = 0) {
-  fs.mkdirSync("cache", { recursive: true });
-  const file = path.join("cache", `${id}.json`);
-  fs.writeFileSync(file, JSON.stringify(lessons));
-  const time = new Date(Date.now() - ageMs);
-  fs.utimesSync(file, time, time);
+function plan(events, etag = 'W/"v1"') {
+  return () => new Response(JSON.stringify({ events, fetched_at: "2026-12-07 18:11:24" }), { status: 200, headers: { ETag: etag } });
 }
 
-const cachedLesson = {
-  name: "Cached",
-  type: "w",
-  teacher: "",
-  date: ["2026", "12", "01"],
-  block: { from: [8, 0], to: [9, 35] },
-  data: "",
-};
+function writeCache(id, body) {
+  fs.mkdirSync("cache", { recursive: true });
+  fs.writeFileSync(path.join("cache", `plan-${id}.json`), typeof body === "string" ? body : JSON.stringify(body));
+}
 
 beforeEach(() => {
   process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "wat-test-")));
-  requestedUrls = [];
+  requests = [];
 });
 
 afterEach(() => {
@@ -47,93 +47,148 @@ afterEach(() => {
   process.chdir(realCwd);
 });
 
-test("one lesson without a type in its info does not wipe the rest of the plan", async () => {
-  respondWith(lessonHtml() + lessonHtml({ info: "Konsultacje" }));
+test("group's lessons come from watplan.me with their own start and end times", async () => {
+  serve(plan([event]));
 
   const lessons = await getLessons("G1", []);
 
-  assert.deepEqual(lessons.map((lesson) => lesson.name), ["AM1"]);
+  assert.equal(requests[0].url, "https://watplan.me/api/plan/G1");
+  assert.deepEqual(lessons, [{
+    name: "Grafika komputerowa",
+    type: "Wykład",
+    teacher: " Kowalski Jan",
+    date: ["2026", "12", "10"],
+    block: { from: [8, 0], to: [9, 35] },
+    data: "317 S",
+  }]);
 });
 
-test("lesson in an unknown block is skipped instead of breaking the calendar", async () => {
-  respondWith(lessonHtml() + lessonHtml({ block: "block9" }));
+test("requests identify as a bot so they do not spend watplan.me's WAT fetch budget", async () => {
+  serve(plan([event]));
+
+  await getLessons("G1", []);
+
+  assert.match(requests[0].userAgent, /bot/i);
+});
+
+test("unknown group is reported as missing, not as an empty calendar", async () => {
+  serve(() => new Response('{"error":"nie znaleziono planu"}', { status: 404 }));
+
+  assert.equal(await getLessons("NOPE", []), null);
+});
+
+test("an unknown group is remembered, so repeated requests do not reach watplan.me", async () => {
+  serve(() => new Response("{}", { status: 404 }));
+
+  await getLessons("NOPE", []);
+  assert.equal(await getLessons("NOPE", []), null);
+
+  assert.equal(requests.length, 1);
+});
+
+test("second request within the TTL does not ask watplan.me again", async () => {
+  serve(plan([event]));
+
+  await getLessons("G1", []);
+  const lessons = await getLessons("G1", []);
+
+  assert.equal(lessons.length, 1);
+  assert.equal(requests.length, 1);
+});
+
+test("concurrent requests share one download", async () => {
+  serve(plan([event]));
+
+  await Promise.all([getLessons("G1", []), getLessons("G1", [])]);
+
+  assert.equal(requests.length, 1);
+});
+
+test("after the TTL the plan is revalidated with its ETag and kept on 304", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  serve(plan([event], 'W/"abc"'));
+  await getLessons("G1", []);
+
+  t.mock.timers.tick(16 * 60 * 1000);
+  serve(() => new Response(null, { status: 304 }));
+  const lessons = await getLessons("G1", []);
+
+  assert.equal(requests[1].ifNoneMatch, 'W/"abc"');
+  assert.equal(lessons.length, 1);
+});
+
+test("watplan.me outage serves the last cached plan", async () => {
+  writeCache("G1", { events: [event] });
+  serve(() => new Response("Bad gateway", { status: 502 }));
 
   const lessons = await getLessons("G1", []);
 
   assert.equal(lessons.length, 1);
-  assert.ok(lessons.every((lesson) => lesson.block));
 });
 
-test("plan is requested for the current semester, not a pinned date", async () => {
-  respondWith(lessonHtml());
+test("watplan.me outage with nothing cached reports the upstream status", async () => {
+  serve(() => new Response("Bad gateway", { status: 502 }));
 
+  await assert.rejects(getLessons("G1", []), /502/);
+});
+
+test("a plan still being fetched (202) or of the wrong shape keeps the cached plan", async () => {
+  writeCache("G1", { events: [event] });
+  serve(() => new Response('{"status":"fetching"}', { status: 202 }));
+  assert.equal((await getLessons("G1", [])).length, 1);
+
+  fs.mkdirSync("other");
+  process.chdir("other");
+  writeCache("G1", { events: [event] });
+  serve(() => new Response('{"error":"maintenance"}', { status: 200 }));
+  assert.equal((await getLessons("G1", [])).length, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync("cache/plan-G1.json", "utf8")), { events: [event] });
+});
+
+test("one malformed event keeps the last valid plan instead of breaking the calendar", async () => {
+  writeCache("G1", { events: [event] });
+  serve(plan([event, { ...event, start: undefined }]));
+
+  const lessons = await getLessons("G1", []);
+
+  assert.equal(lessons.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync("cache/plan-G1.json", "utf8")).events.length, 1);
+});
+
+test("a group that watplan.me no longer has does not come back during a later outage", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  serve(plan([event]));
   await getLessons("G1", []);
 
-  assert.equal(new URL(requestedUrls[0]).searchParams.has("date"), false);
+  t.mock.timers.tick(16 * 60 * 1000);
+  serve(() => new Response("{}", { status: 404 }));
+  assert.equal(await getLessons("G1", []), null);
+
+  t.mock.timers.tick(16 * 60 * 1000);
+  serve(() => new Response("Bad gateway", { status: 502 }));
+  await assert.rejects(getLessons("G1", []), /502/);
 });
 
-test("blocked request (403) serves the last cached plan", async () => {
-  writeCache("G1", [cachedLesson], 60 * 60 * 1000);
-  respondWith("Request unsuccessful. Incapsula incident ID: 1", 403);
+test("corrupt cache file is replaced instead of blocking the group", async () => {
+  writeCache("G1", '{"events":[');
+  serve(plan([event]));
 
   const lessons = await getLessons("G1", []);
 
-  assert.deepEqual(lessons, [cachedLesson]);
-});
-
-test("blocked request without a cached plan reports the upstream status", async () => {
-  respondWith("Request unsuccessful. Incapsula incident ID: 1", 403);
-
-  await assert.rejects(getLessons("G1", []), /403/);
-});
-
-test("page without lessons and no cached plan is a failure, not an empty calendar", async () => {
-  respondWith("<html><body>Logowanie</body></html>");
-
-  await assert.rejects(getLessons("G1", []), /no lessons/);
-});
-
-test("corrupt cache file is replaced from planzajec instead of blocking the group", async () => {
-  writeCache("G1", [cachedLesson], 60 * 1000);
-  fs.writeFileSync("cache/G1.json", '[{"name":');
-  respondWith(lessonHtml());
-
-  const lessons = await getLessons("G1", []);
-
-  assert.deepEqual(lessons.map((lesson) => lesson.name), ["AM1"]);
-  assert.equal(JSON.parse(fs.readFileSync("cache/G1.json", "utf8"))[0].name, "AM1");
+  assert.equal(lessons.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync("cache/plan-G1.json", "utf8")).events.length, 1);
 });
 
 test("fresh plan is served even when it cannot be written to the cache", async () => {
-  writeCache("G1", [cachedLesson], 60 * 60 * 1000);
-  fs.chmodSync("cache/G1.json", 0o444);
+  writeCache("G1", { events: [] });
+  fs.chmodSync("cache/plan-G1.json", 0o444);
   fs.chmodSync("cache", 0o555);
-  respondWith(lessonHtml());
+  serve(plan([event]));
 
   try {
     const lessons = await getLessons("G1", []);
-    assert.deepEqual(lessons.map((lesson) => lesson.name), ["AM1"]);
+    assert.equal(lessons.length, 1);
   } finally {
     fs.chmodSync("cache", 0o755);
   }
-});
-
-test("cache younger than the TTL is served without asking planzajec", async () => {
-  writeCache("G1", [cachedLesson], 60 * 1000);
-  respondWith(lessonHtml());
-
-  const lessons = await getLessons("G1", []);
-
-  assert.deepEqual(lessons, [cachedLesson]);
-  assert.equal(requestedUrls.length, 0);
-});
-
-test("expired cache is refreshed from planzajec", async () => {
-  writeCache("G1", [cachedLesson], 60 * 60 * 1000);
-  respondWith(lessonHtml());
-
-  const lessons = await getLessons("G1", []);
-
-  assert.deepEqual(lessons.map((lesson) => lesson.name), ["AM1"]);
-  assert.equal(JSON.parse(fs.readFileSync("cache/G1.json", "utf8"))[0].name, "AM1");
 });

@@ -33,12 +33,16 @@ export async function GET(
 		});
 	});
 
-	let lessons: Lesson[];
+	let lessons: Lesson[] | null;
 	try {
 		lessons = await getLessons(id, filters);
 	} catch (error) {
 		console.error(`Plan for group ${id} is unavailable:`, error);
 		return new Response("Plan zajęć jest chwilowo niedostępny", { status: 502 });
+	}
+
+	if (!lessons) {
+		return new Response("Nieznana grupa", { status: 404 });
 	}
 
 	return new Response(getCalendar(lessons).toString(), {

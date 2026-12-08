@@ -2,15 +2,12 @@ import ical from "ical-generator";
 import { DateTime } from "luxon";
 import type { Lesson } from "./scrapper";
 
-const CALENDAR_REFRESH_SECONDS = 60 * 60;
-
 export function getCalendar(lessons: Lesson[]) {
 	const cal = ical({
 		prodId: {
 			company: "peciak.xyz",
 			product: "wat.peciak.xyz",
 		},
-		ttl: CALENDAR_REFRESH_SECONDS,
 	});
 
 	lessons.forEach((lesson) => {

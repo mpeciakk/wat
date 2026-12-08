@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import * as cheerio from "cheerio";
+import path from "node:path";
 
 export type LessonBlock = {
   from: [number, number];
@@ -15,109 +15,154 @@ export type Lesson = {
   data: string;
 };
 
-const blocks: { [key: string]: LessonBlock } = {
-  "1": { from: [8, 0], to: [9, 35] },
-  "2": { from: [9, 50], to: [11, 25] },
-  "3": { from: [11, 40], to: [13, 15] },
-  "4": { from: [13, 30], to: [15, 5] },
-  "5": { from: [16, 0], to: [17, 35] },
-  "6": { from: [17, 50], to: [19, 25] },
-  "7": { from: [19, 40], to: [21, 15] },
-};
-
 export type Filter = {
   key: keyof Lesson;
   value: string;
   inverted: boolean;
 };
 
+type PlanEvent = {
+  date: string;
+  start: string;
+  end: string;
+  subject: string;
+  type: string;
+  teacher?: string;
+  room?: string;
+};
+
+type Plan = {
+  events: PlanEvent[];
+};
+
+type RememberedPlan = {
+  plan: Plan | null;
+  etag: string | null;
+  checkedAt: number;
+};
+
 const CACHE_DIR = "./cache";
 const CACHE_TTL_MS = 15 * 60 * 1000;
-const PLAN_URL = "https://planzajec.wcy.wat.edu.pl/pl/rozklad";
+const PLAN_URL = "https://watplan.me/api/plan";
+const USER_AGENT = "wat-ics-exporter bot";
 
-function parseLessons(html: string) {
-  const $ = cheerio.load(html);
-  const lessons: Lesson[] = [];
+const remembered = new Map<string, RememberedPlan>();
+const refreshing = new Map<string, Promise<Plan | null>>();
 
-  $("div.lesson").each((_, element) => {
-    const date = $(element).find("span.date").text().trim().split("_");
-    const blockId = $(element)
-      .find("span.block_id")
-      .text()
-      .trim()
-      .replace("block", "");
-    const block = blocks[blockId];
-    const name = $(element).find("span.name").text();
-    const infoText = $(element).find("span.info").text().trim();
-    const info = infoText.split("-");
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME = /^\d{2}:\d{2}$/;
 
-    if (!block || info.length < 2) {
-      console.warn(`Skipping unparsable lesson: ${date.join("-")} block ${blockId} "${infoText}"`);
-      return;
-    }
-
-    const lessonName = info[0].trim();
-    const lessonType = info[1].trim().replace("(", "").replace(")", "");
-    const teacher = info.length > 2 ? info[2] : "";
-
-    lessons.push({
-      name: lessonName,
-      type: lessonType,
-      teacher,
-      date,
-      block,
-      data: name,
-    });
-  });
-
-  return lessons;
+function isEvent(event: PlanEvent) {
+  return typeof event === "object" && event !== null
+    && DATE.test(event.date) && TIME.test(event.start) && TIME.test(event.end)
+    && typeof event.subject === "string" && typeof event.type === "string";
 }
 
-async function fetchLessons(id: string) {
-  const response = await fetch(`${PLAN_URL}?grupa_id=${encodeURIComponent(id)}`);
-
-  if (!response.ok) {
-    throw new Error(`planzajec responded with ${response.status} for group ${id}`);
-  }
-
-  const lessons = parseLessons(await response.text());
-
-  if (!lessons.length) {
-    throw new Error(`planzajec returned no lessons for group ${id}`);
-  }
-
-  return lessons;
+function isPlan(data: unknown): data is Plan {
+  return typeof data === "object" && data !== null
+    && Array.isArray((data as Plan).events) && (data as Plan).events.every(isEvent);
 }
 
-function readCache(id: string) {
-  const file = `${CACHE_DIR}/${id}.json`;
-
+function readCache(file: string) {
   if (!fs.existsSync(file)) {
     return null;
   }
 
   try {
-    return {
-      lessons: JSON.parse(fs.readFileSync(file, "utf8")) as Lesson[],
-      ageMs: Date.now() - fs.statSync(file).mtimeMs,
-    };
+    const data: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (isPlan(data)) {
+      return data;
+    }
+    console.error(`Ignoring cached plan with unexpected format: ${file}`);
   } catch (error) {
-    console.error(`Ignoring unreadable cached plan for group ${id}:`, error);
-    return null;
+    console.error(`Ignoring unreadable cached plan ${file}:`, error);
   }
+
+  return null;
 }
 
-function updateCache(id: string, lessons: Lesson[]) {
-  const file = `${CACHE_DIR}/${id}.json`;
+function updateCache(file: string, body: string) {
   const tmpFile = `${file}.${crypto.randomUUID()}.tmp`;
 
   try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
-    fs.writeFileSync(tmpFile, JSON.stringify(lessons, null, 2));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmpFile, body);
     fs.renameSync(tmpFile, file);
   } catch (error) {
-    console.error(`Could not cache the plan for group ${id}:`, error);
+    console.error(`Could not cache ${file}:`, error);
   }
+}
+
+function forgetCache(file: string) {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch (error) {
+    console.error(`Could not remove cached plan ${file}:`, error);
+  }
+}
+
+async function refreshPlan(id: string, file: string) {
+  const known = remembered.get(file);
+  const cached = known ? known.plan : readCache(file);
+  const remember = (plan: Plan, etag: string | null) => {
+    remembered.set(file, { plan, etag, checkedAt: Date.now() });
+    return plan;
+  };
+
+  try {
+    const headers: Record<string, string> = { "User-Agent": USER_AGENT };
+    if (known?.etag) {
+      headers["If-None-Match"] = known.etag;
+    }
+
+    const response = await fetch(`${PLAN_URL}/${encodeURIComponent(id)}`, { headers });
+
+    if (response.status === 404) {
+      forgetCache(file);
+      remembered.set(file, { plan: null, etag: null, checkedAt: Date.now() });
+      return null;
+    }
+
+    if (response.status === 304 && cached) {
+      return remember(cached, known?.etag ?? null);
+    }
+
+    if (response.status !== 200) {
+      throw new Error(`watplan.me responded with ${response.status} for group ${id}`);
+    }
+
+    const body = await response.text();
+    const plan: unknown = JSON.parse(body);
+
+    if (!isPlan(plan)) {
+      throw new Error(`watplan.me sent a plan in an unexpected format for group ${id}`);
+    }
+
+    updateCache(file, body);
+    return remember(plan, response.headers.get("ETag"));
+  } catch (error) {
+    if (!cached) {
+      throw error;
+    }
+
+    console.error(`Serving cached plan for group ${id}:`, error);
+    return remember(cached, known?.etag ?? null);
+  }
+}
+
+function toTime(time: string) {
+  return time.split(":").map(Number) as [number, number];
+}
+
+function toLesson(event: PlanEvent): Lesson {
+  return {
+    name: event.subject,
+    type: event.type.charAt(0).toUpperCase() + event.type.slice(1),
+    teacher: event.teacher ? ` ${event.teacher}` : "",
+    date: event.date.split("-"),
+    block: { from: toTime(event.start), to: toTime(event.end) },
+    data: event.room ?? "",
+  };
 }
 
 function filterLessons(lessons: Lesson[], filters: Filter[]) {
@@ -142,24 +187,24 @@ function filterLessons(lessons: Lesson[], filters: Filter[]) {
 }
 
 export async function getLessons(id: string, filters: Filter[]) {
-  const cached = readCache(id);
+  const file = path.resolve(CACHE_DIR, `plan-${id}.json`);
+  const known = remembered.get(file);
+  let plan: Plan | null;
 
-  if (cached && cached.ageMs < CACHE_TTL_MS) {
-    return filterLessons(cached.lessons, filters);
-  }
-
-  let lessons: Lesson[];
-  try {
-    lessons = await fetchLessons(id);
-  } catch (error) {
-    if (!cached) {
-      throw error;
+  if (known && Date.now() - known.checkedAt < CACHE_TTL_MS) {
+    plan = known.plan;
+  } else {
+    let pending = refreshing.get(file);
+    if (!pending) {
+      pending = refreshPlan(id, file).finally(() => refreshing.delete(file));
+      refreshing.set(file, pending);
     }
-
-    console.error(`Serving cached plan for group ${id}:`, error);
-    return filterLessons(cached.lessons, filters);
+    plan = await pending;
   }
 
-  updateCache(id, lessons);
-  return filterLessons(lessons, filters);
+  if (!plan) {
+    return null;
+  }
+
+  return filterLessons(plan.events.map(toLesson), filters);
 }
