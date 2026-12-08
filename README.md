@@ -1,36 +1,21 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# wat
 
-## Getting Started
+Cloudflare Worker that serves a WAT group's timetable as an iCalendar feed:
 
-First, run the development server:
-
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+```
+https://wat.peciak.xyz/api/calendar/<group id>
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Query parameters filter lessons by `name`, `type`, `teacher`, `date` or `data` (the room), compared case-insensitively. `key=value` keeps matching lessons, `key!=value` drops them. For example `?type=Wykład` returns only lectures, `?type!=Wykład` everything else. Other parameters are ignored.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+The plan comes from [watplan.me](https://watplan.me) (`/api/plan/<group id>`), not from planzajec.wcy.wat.edu.pl, which blocks automated clients. A plan is reused for 15 minutes, then revalidated with its ETag. The last good plan is kept in the Cache API and served while watplan.me is unavailable; with nothing stored the feed answers 502. Unknown groups answer 404.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Development
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+npm install
+npm test           # node --test, Node 22.6 or newer
+npm run typecheck
+npm run dev        # wrangler dev on http://localhost:8787
+npm run deploy     # wrangler deploy, after wrangler login
+```

@@ -1,6 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
-
 export type LessonBlock = {
   from: [number, number];
   to: [number, number];
@@ -35,22 +32,25 @@ type Plan = {
   events: PlanEvent[];
 };
 
-type RememberedPlan = {
-  plan: Plan | null;
+type StoredPlan = {
+  plan: Plan;
   etag: string | null;
+};
+
+type RememberedPlan = {
+  stored: StoredPlan | null;
   checkedAt: number;
 };
 
-const CACHE_DIR = "./cache";
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const STORED_PLAN_SECONDS = 30 * 24 * 60 * 60;
 const PLAN_URL = "https://watplan.me/api/plan";
 const USER_AGENT = "wat-ics-exporter bot";
-
-const remembered = new Map<string, RememberedPlan>();
-const refreshing = new Map<string, Promise<Plan | null>>();
-
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME = /^\d{2}:\d{2}$/;
+
+const remembered = new Map<string, RememberedPlan>();
+const refreshing = new Map<string, Promise<StoredPlan | null>>();
 
 function isEvent(event: PlanEvent) {
   return typeof event === "object" && event !== null
@@ -63,68 +63,73 @@ function isPlan(data: unknown): data is Plan {
     && Array.isArray((data as Plan).events) && (data as Plan).events.every(isEvent);
 }
 
-function readCache(file: string) {
-  if (!fs.existsSync(file)) {
+async function readStored(key: string): Promise<StoredPlan | null> {
+  const response = await caches.default.match(key);
+
+  if (!response) {
     return null;
   }
 
   try {
-    const data: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    const data: unknown = await response.json();
     if (isPlan(data)) {
-      return data;
+      return { plan: data, etag: response.headers.get("ETag") };
     }
-    console.error(`Ignoring cached plan with unexpected format: ${file}`);
+    console.error(`Ignoring stored plan with unexpected format: ${key}`);
   } catch (error) {
-    console.error(`Ignoring unreadable cached plan ${file}:`, error);
+    console.error(`Ignoring unreadable stored plan ${key}:`, error);
   }
 
   return null;
 }
 
-function updateCache(file: string, body: string) {
-  const tmpFile = `${file}.${crypto.randomUUID()}.tmp`;
+async function store(key: string, body: string, etag: string | null) {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "Cache-Control": `max-age=${STORED_PLAN_SECONDS}`,
+  };
+  if (etag) {
+    headers.ETag = etag;
+  }
 
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmpFile, body);
-    fs.renameSync(tmpFile, file);
+    await caches.default.put(key, new Response(body, { headers }));
   } catch (error) {
-    console.error(`Could not cache ${file}:`, error);
+    console.error(`Could not store plan ${key}:`, error);
   }
 }
 
-function forgetCache(file: string) {
+async function forget(key: string) {
   try {
-    fs.rmSync(file, { force: true });
+    await caches.default.delete(key);
   } catch (error) {
-    console.error(`Could not remove cached plan ${file}:`, error);
+    console.error(`Could not remove stored plan ${key}:`, error);
   }
 }
 
-async function refreshPlan(id: string, file: string) {
-  const known = remembered.get(file);
-  const cached = known ? known.plan : readCache(file);
-  const remember = (plan: Plan, etag: string | null) => {
-    remembered.set(file, { plan, etag, checkedAt: Date.now() });
-    return plan;
+async function refreshPlan(id: string, key: string) {
+  const known = remembered.get(key);
+  const previous = known ? known.stored : await readStored(key);
+  const remember = (stored: StoredPlan | null) => {
+    remembered.set(key, { stored, checkedAt: Date.now() });
+    return stored;
   };
 
   try {
     const headers: Record<string, string> = { "User-Agent": USER_AGENT };
-    if (known?.etag) {
-      headers["If-None-Match"] = known.etag;
+    if (previous?.etag) {
+      headers["If-None-Match"] = previous.etag;
     }
 
     const response = await fetch(`${PLAN_URL}/${encodeURIComponent(id)}`, { headers });
 
     if (response.status === 404) {
-      forgetCache(file);
-      remembered.set(file, { plan: null, etag: null, checkedAt: Date.now() });
-      return null;
+      await forget(key);
+      return remember(null);
     }
 
-    if (response.status === 304 && cached) {
-      return remember(cached, known?.etag ?? null);
+    if (response.status === 304 && previous) {
+      return remember(previous);
     }
 
     if (response.status !== 200) {
@@ -138,15 +143,16 @@ async function refreshPlan(id: string, file: string) {
       throw new Error(`watplan.me sent a plan in an unexpected format for group ${id}`);
     }
 
-    updateCache(file, body);
-    return remember(plan, response.headers.get("ETag"));
+    const etag = response.headers.get("ETag");
+    await store(key, body, etag);
+    return remember({ plan, etag });
   } catch (error) {
-    if (!cached) {
+    if (!previous) {
       throw error;
     }
 
-    console.error(`Serving cached plan for group ${id}:`, error);
-    return remember(cached, known?.etag ?? null);
+    console.error(`Serving stored plan for group ${id}:`, error);
+    return remember(previous);
   }
 }
 
@@ -186,25 +192,25 @@ function filterLessons(lessons: Lesson[], filters: Filter[]) {
   });
 }
 
-export async function getLessons(id: string, filters: Filter[]) {
-  const file = path.resolve(CACHE_DIR, `plan-${id}.json`);
-  const known = remembered.get(file);
-  let plan: Plan | null;
+export async function getLessons(id: string, filters: Filter[], origin: string) {
+  const key = `${origin}/__plan/${id}`;
+  const known = remembered.get(key);
+  let stored: StoredPlan | null;
 
   if (known && Date.now() - known.checkedAt < CACHE_TTL_MS) {
-    plan = known.plan;
+    stored = known.stored;
   } else {
-    let pending = refreshing.get(file);
+    let pending = refreshing.get(key);
     if (!pending) {
-      pending = refreshPlan(id, file).finally(() => refreshing.delete(file));
-      refreshing.set(file, pending);
+      pending = refreshPlan(id, key).finally(() => refreshing.delete(key));
+      refreshing.set(key, pending);
     }
-    plan = await pending;
+    stored = await pending;
   }
 
-  if (!plan) {
+  if (!stored) {
     return null;
   }
 
-  return filterLessons(plan.events.map(toLesson), filters);
+  return filterLessons(stored.plan.events.map(toLesson), filters);
 }

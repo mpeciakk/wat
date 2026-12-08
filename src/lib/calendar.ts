@@ -1,6 +1,6 @@
 import ical from "ical-generator";
 import { DateTime } from "luxon";
-import type { Lesson } from "./scrapper";
+import type { Lesson } from "../plan.ts";
 
 export function getCalendar(lessons: Lesson[]) {
 	const cal = ical({
