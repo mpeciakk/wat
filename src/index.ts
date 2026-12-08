@@ -1,9 +1,19 @@
 import { getCalendar } from "./lib/calendar.ts";
 import { type Filter, getLessons, type Lesson } from "./plan.ts";
 
-const CALENDAR_PATH = /^\/api\/calendar\/([^/]+)$/;
+const CALENDAR_PATH = /^\/api\/calendar\/([^/]+)\/?$/;
 const GROUP_ID = /^[A-Za-z0-9_-]+$/;
 const LESSON_FIELDS = new Set(["name", "type", "teacher", "date", "data"]);
+const renderedCalendars = new WeakMap<Lesson[], string>();
+
+function renderCalendar(lessons: Lesson[]) {
+  let calendar = renderedCalendars.get(lessons);
+  if (!calendar) {
+    calendar = getCalendar(lessons);
+    renderedCalendars.set(lessons, calendar);
+  }
+  return calendar;
+}
 
 function readFilters(searchParams: URLSearchParams) {
   const filters: Filter[] = [];
@@ -48,7 +58,7 @@ export default {
       return new Response("Nieznana grupa", { status: 404 });
     }
 
-    return new Response(getCalendar(lessons).toString(), {
+    return new Response(renderCalendar(lessons), {
       headers: {
         "Content-Type": "text/calendar; charset=utf-8",
         "Content-Disposition": 'inline; filename="calendar.ics"',

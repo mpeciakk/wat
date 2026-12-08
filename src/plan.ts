@@ -50,6 +50,7 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME = /^\d{2}:\d{2}$/;
 
 const remembered = new Map<string, RememberedPlan>();
+const filteredLessons = new WeakMap<StoredPlan, Map<string, Lesson[]>>();
 const refreshing = new Map<string, Promise<StoredPlan | null>>();
 
 function isEvent(event: PlanEvent) {
@@ -213,5 +214,18 @@ export async function getLessons(id: string, filters: Filter[], origin: string) 
     return null;
   }
 
-  return filterLessons(stored.plan.events.map(toLesson), filters);
+  let byFilters = filteredLessons.get(stored);
+  if (!byFilters) {
+    byFilters = new Map();
+    filteredLessons.set(stored, byFilters);
+  }
+
+  const filtersKey = JSON.stringify(filters);
+  let lessons = byFilters.get(filtersKey);
+  if (!lessons) {
+    lessons = filterLessons(stored.plan.events.map(toLesson), filters);
+    byFilters.set(filtersKey, lessons);
+  }
+
+  return lessons;
 }

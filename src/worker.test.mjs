@@ -97,6 +97,7 @@ test("unknown query keys are ignored and invalid ids rejected", async () => {
   serve(plan([event]));
 
   assert.equal((await get("/api/calendar/G1?utm_source=x")).status, 200);
+  assert.equal((await get("/api/calendar/G1/")).status, 200);
   assert.equal((await get("/api/calendar/G%2F1")).status, 400);
   assert.equal((await get("/nope")).status, 404);
 });
@@ -115,6 +116,20 @@ test("unknown group answers 404 and is remembered", async () => {
   assert.equal((await get("/api/calendar/NOPE")).status, 404);
   assert.equal((await get("/api/calendar/NOPE")).status, 404);
   assert.equal(requests.length, 1);
+});
+
+test("a repeated request reuses the rendered calendar until the plan changes", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  serve(plan([event], 'W/"v1"'));
+  const first = await (await get("/api/calendar/G1")).text();
+  const again = await (await get("/api/calendar/G1")).text();
+
+  t.mock.timers.tick(16 * 60 * 1000);
+  serve(plan([{ ...event, room: "100 S" }], 'W/"v2"'));
+  const changed = await (await get("/api/calendar/G1")).text();
+
+  assert.equal(again, first);
+  assert.match(changed, /100 S/);
 });
 
 test("second request within the TTL and concurrent requests share one download", async () => {

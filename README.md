@@ -14,7 +14,7 @@ The plan comes from [watplan.me](https://watplan.me) (`/api/plan/<group id>`), n
 
 ```bash
 npm install
-npm test           # node --test, Node 22.6 or newer
+npm test           # node --test, Node 22.18 / 23.6 or newer
 npm run typecheck
 npm run dev        # wrangler dev on http://localhost:8787
 npm run deploy     # wrangler deploy, after wrangler login
