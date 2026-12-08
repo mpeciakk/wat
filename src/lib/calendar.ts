@@ -18,18 +18,28 @@ function warsawOffsetMs(utcMs: number) {
 	return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) - utcMs;
 }
 
-const utcStamps = new Map<string, string>();
+const HOUR_MS = 60 * 60 * 1000;
+const dayOffsets = new Map<string, number | null>();
+
+function steadyDayOffset(date: string[]) {
+	const key = date.join("-");
+	if (!dayOffsets.has(key)) {
+		const midnight = Date.UTC(Number(date[0]), Number(date[1]) - 1, Number(date[2]));
+		const before = warsawOffsetMs(midnight - 3 * HOUR_MS);
+		const after = warsawOffsetMs(midnight + 24 * HOUR_MS);
+		dayOffsets.set(key, before === after ? before : null);
+	}
+	return dayOffsets.get(key)!;
+}
 
 function warsawToUtc(date: string[], [hour, minute]: [number, number]) {
-	const key = `${date.join("-")}T${hour}:${minute}`;
-	let stamp = utcStamps.get(key);
-	if (!stamp) {
-		const asUtc = Date.UTC(Number(date[0]), Number(date[1]) - 1, Number(date[2]), hour, minute);
-		const guess = asUtc - warsawOffsetMs(asUtc);
-		stamp = formatUtc(new Date(asUtc - warsawOffsetMs(guess)));
-		utcStamps.set(key, stamp);
+	const asUtc = Date.UTC(Number(date[0]), Number(date[1]) - 1, Number(date[2]), hour, minute);
+	const steady = steadyDayOffset(date);
+	if (steady !== null) {
+		return formatUtc(new Date(asUtc - steady));
 	}
-	return stamp;
+	const guess = asUtc - warsawOffsetMs(asUtc);
+	return formatUtc(new Date(asUtc - warsawOffsetMs(guess)));
 }
 
 function formatUtc(date: Date) {
@@ -45,7 +55,13 @@ function utf8Length(char: string) {
 	return codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
 }
 
+const encoder = new TextEncoder();
+
 function foldLine(line: string) {
+	if (encoder.encode(line).length <= MAX_LINE_BYTES) {
+		return line;
+	}
+
 	let folded = "";
 	let bytes = 0;
 	for (const char of line) {
@@ -65,13 +81,14 @@ export function getCalendar(lessons: Lesson[]) {
 	const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", `PRODID:${PRODID}`];
 
 	for (const lesson of lessons) {
+		const [start, end] = [warsawToUtc(lesson.date, lesson.block.from), warsawToUtc(lesson.date, lesson.block.to)].sort();
 		lines.push(
 			"BEGIN:VEVENT",
 			`UID:${crypto.randomUUID()}`,
 			"SEQUENCE:0",
 			`DTSTAMP:${stamp}`,
-			`DTSTART:${warsawToUtc(lesson.date, lesson.block.from)}`,
-			`DTEND:${warsawToUtc(lesson.date, lesson.block.to)}`,
+			`DTSTART:${start}`,
+			`DTEND:${end}`,
 			`SUMMARY:${escapeText(lesson.name)}`,
 			`DESCRIPTION:${escapeText(`${lesson.type}\n${lesson.teacher}\n\n${lesson.data}`)}`,
 			"END:VEVENT",

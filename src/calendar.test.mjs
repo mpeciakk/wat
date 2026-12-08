@@ -20,6 +20,23 @@ test("calendar is byte-identical to what ical-generator produced, apart from UID
   assert.equal(actual, expected);
 });
 
+test("a lesson whose end is before its start is written start-first, as ical-generator did", () => {
+  const [lesson] = getCalendar([{ ...lessons[0], block: { from: [11, 25], to: [9, 50] } }]).match(/DTSTART:\S+|DTEND:\S+/g);
+
+  assert.equal(lesson, "DTSTART:20261002T075000Z");
+});
+
+test("times on DST change days convert exactly, including the hours around the switch", () => {
+  const at = (date, from) => getCalendar([{ ...lessons[0], date, block: { from, to: from } }]).match(/DTSTART:(\S+)/)[1];
+
+  assert.equal(at(["2026", "10", "25"], [1, 30]), "20261024T233000Z");
+  assert.equal(at(["2026", "10", "25"], [3, 30]), "20261025T023000Z");
+  assert.equal(at(["2027", "03", "28"], [1, 30]), "20270328T003000Z");
+  assert.equal(at(["2027", "03", "28"], [3, 30]), "20270328T013000Z");
+  assert.equal(at(["2026", "12", "08"], [8, 0]), "20261208T070000Z");
+  assert.equal(at(["2026", "07", "08"], [8, 0]), "20260708T060000Z");
+});
+
 test("every event gets its own UID", () => {
   const uids = getCalendar(lessons).match(/^UID:.*$/gm);
 

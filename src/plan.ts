@@ -51,6 +51,7 @@ const TIME = /^\d{2}:\d{2}$/;
 
 const remembered = new Map<string, RememberedPlan>();
 const filteredLessons = new WeakMap<StoredPlan, Map<string, Lesson[]>>();
+const MAX_FILTER_SETS_PER_PLAN = 20;
 const refreshing = new Map<string, Promise<StoredPlan | null>>();
 
 function isEvent(event: PlanEvent) {
@@ -223,6 +224,9 @@ export async function getLessons(id: string, filters: Filter[], origin: string) 
   const filtersKey = JSON.stringify(filters);
   let lessons = byFilters.get(filtersKey);
   if (!lessons) {
+    if (byFilters.size >= MAX_FILTER_SETS_PER_PLAN) {
+      byFilters.clear();
+    }
     lessons = filterLessons(stored.plan.events.map(toLesson), filters);
     byFilters.set(filtersKey, lessons);
   }
