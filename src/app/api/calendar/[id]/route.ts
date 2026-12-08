@@ -4,11 +4,18 @@ import { type Filter, getLessons, type Lesson } from "@/lib/scrapper";
 
 export const revalidate = 0;
 
+const GROUP_ID = /^[A-Za-z0-9_-]+$/;
+
 export async function GET(
 	request: NextRequest,
 	{ params }: { params: Promise<{ id: string }> },
 ) {
 	const id = (await params).id;
+
+	if (!GROUP_ID.test(id)) {
+		return new Response("Invalid group id", { status: 400 });
+	}
+
 	const searchParams = request.nextUrl.searchParams;
 
 	const filters: Filter[] = [];
@@ -20,7 +27,15 @@ export async function GET(
 		});
 	});
 
-	return new Response(getCalendar(await getLessons(id, filters)).toString(), {
+	let lessons: Lesson[];
+	try {
+		lessons = await getLessons(id, filters);
+	} catch (error) {
+		console.error(`Plan for group ${id} is unavailable:`, error);
+		return new Response("Plan zajęć jest chwilowo niedostępny", { status: 502 });
+	}
+
+	return new Response(getCalendar(lessons).toString(), {
 		headers: {
 			"Content-Type": "text/calendar; charset=utf-8",
 			"Content-Disposition": 'inline; filename="calendar.ics"',

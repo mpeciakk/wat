@@ -32,64 +32,72 @@ export type Filter = {
 };
 
 const CACHE_DIR = "./cache";
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const PLAN_URL = "https://planzajec.wcy.wat.edu.pl/pl/rozklad";
+
+function parseLessons(html: string) {
+  const $ = cheerio.load(html);
+  const lessons: Lesson[] = [];
+
+  $("div.lesson").each((_, element) => {
+    const date = $(element).find("span.date").text().trim().split("_");
+    const blockId = $(element)
+      .find("span.block_id")
+      .text()
+      .trim()
+      .replace("block", "");
+    const block = blocks[blockId];
+    const name = $(element).find("span.name").text();
+    const infoText = $(element).find("span.info").text().trim();
+    const info = infoText.split("-");
+
+    if (!block || info.length < 2) {
+      console.warn(`Skipping unparsable lesson: ${date.join("-")} block ${blockId} "${infoText}"`);
+      return;
+    }
+
+    const lessonName = info[0].trim();
+    const lessonType = info[1].trim().replace("(", "").replace(")", "");
+    const teacher = info.length > 2 ? info[2] : "";
+
+    lessons.push({
+      name: lessonName,
+      type: lessonType,
+      teacher,
+      date,
+      block,
+      data: name,
+    });
+  });
+
+  return lessons;
+}
 
 async function fetchLessons(id: string) {
-  const URL = `https://planzajec.wcy.wat.edu.pl/pl/rozklad?date=1771801200&grupa_id=${id}`;
+  const response = await fetch(`${PLAN_URL}?grupa_id=${encodeURIComponent(id)}`);
 
-  try {
-    const response = await fetch(URL, {
-      method: "GET",
-      headers: { "Content-Type": "text/html" },
-    });
-
-    const data = await response.text();
-    const $ = cheerio.load(data);
-
-    const lessons: Lesson[] = [];
-
-    $("div.lesson").each((_, element) => {
-      const date = $(element).find("span.date").text().trim().split("_");
-      const blockId = $(element)
-        .find("span.block_id")
-        .text()
-        .trim()
-        .replace("block", "");
-      const block = blocks[blockId];
-      const name = $(element).find("span.name").text();
-      const info = $(element).find("span.info").text().trim().split("-");
-
-      const lessonName = info[0].trim();
-      const lessonType = info[1].trim().replace("(", "").replace(")", "");
-      const teacher = info.length > 2 ? info[2] : "";
-
-      const lesson: Lesson = {
-        name: lessonName,
-        type: lessonType,
-        teacher,
-        date,
-        block,
-        data: name,
-      };
-
-      lessons.push(lesson);
-    });
-
-    return lessons;
-  } catch (error) {
-    console.error("Error fetching lessons:", error);
-    return [];
-  }
-}
-
-async function getCachedLessons(id: string) {
-  return JSON.parse(fs.readFileSync(`${CACHE_DIR}/${id}.json`, "utf8"));
-}
-
-async function updateCache(id: string, lessons: Lesson[]) {
-  if (!fs.existsSync(CACHE_DIR)) {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+  if (!response.ok) {
+    throw new Error(`planzajec responded with ${response.status} for group ${id}`);
   }
 
+  return parseLessons(await response.text());
+}
+
+function readCache(id: string) {
+  const file = `${CACHE_DIR}/${id}.json`;
+
+  if (!fs.existsSync(file)) {
+    return null;
+  }
+
+  return {
+    lessons: JSON.parse(fs.readFileSync(file, "utf8")) as Lesson[],
+    ageMs: Date.now() - fs.statSync(file).mtimeMs,
+  };
+}
+
+function updateCache(id: string, lessons: Lesson[]) {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
   fs.writeFileSync(`${CACHE_DIR}/${id}.json`, JSON.stringify(lessons, null, 2));
 }
 
@@ -115,13 +123,32 @@ function filterLessons(lessons: Lesson[], filters: Filter[]) {
 }
 
 export async function getLessons(id: string, filters: Filter[]) {
-  let lessons = await fetchLessons(id);
+  const cached = readCache(id);
 
-  if (!lessons.length) {
-    lessons = await getCachedLessons(id);
-  } else {
-    updateCache(id, lessons);
+  if (cached && cached.ageMs < CACHE_TTL_MS) {
+    return filterLessons(cached.lessons, filters);
   }
 
-  return filterLessons(lessons, filters);
+  try {
+    const lessons = await fetchLessons(id);
+
+    if (lessons.length) {
+      updateCache(id, lessons);
+      return filterLessons(lessons, filters);
+    }
+
+    if (!cached) {
+      return lessons;
+    }
+
+    console.warn(`planzajec returned no lessons for group ${id}, serving cached plan`);
+  } catch (error) {
+    if (!cached) {
+      throw error;
+    }
+
+    console.error(`Serving cached plan for group ${id}:`, error);
+  }
+
+  return filterLessons(cached.lessons, filters);
 }
