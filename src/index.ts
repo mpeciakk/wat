@@ -41,7 +41,7 @@ export default {
       return new Response("Not found", { status: 404 });
     }
 
-    const id = match[1];
+    const id = match[1].toUpperCase();
     if (!GROUP_ID.test(id)) {
       return new Response("Invalid group id", { status: 400 });
     }

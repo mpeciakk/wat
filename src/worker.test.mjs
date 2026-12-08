@@ -102,6 +102,15 @@ test("unknown query keys are ignored and invalid ids rejected", async () => {
   assert.equal((await get("/nope")).status, 404);
 });
 
+test("group id is case-insensitive, as watplan.me only has upper-case ids", async () => {
+  serve(plan([event]));
+
+  assert.equal((await get("/api/calendar/wcy24ij2s1")).status, 200);
+  assert.equal((await get("/api/calendar/WCY24IJ2S1")).status, 200);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://watplan.me/api/plan/WCY24IJ2S1");
+});
+
 test("requests identify as a bot so they do not spend watplan.me's WAT fetch budget", async () => {
   serve(plan([event]));
 
