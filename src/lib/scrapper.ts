@@ -80,7 +80,13 @@ async function fetchLessons(id: string) {
     throw new Error(`planzajec responded with ${response.status} for group ${id}`);
   }
 
-  return parseLessons(await response.text());
+  const lessons = parseLessons(await response.text());
+
+  if (!lessons.length) {
+    throw new Error(`planzajec returned no lessons for group ${id}`);
+  }
+
+  return lessons;
 }
 
 function readCache(id: string) {
@@ -90,15 +96,28 @@ function readCache(id: string) {
     return null;
   }
 
-  return {
-    lessons: JSON.parse(fs.readFileSync(file, "utf8")) as Lesson[],
-    ageMs: Date.now() - fs.statSync(file).mtimeMs,
-  };
+  try {
+    return {
+      lessons: JSON.parse(fs.readFileSync(file, "utf8")) as Lesson[],
+      ageMs: Date.now() - fs.statSync(file).mtimeMs,
+    };
+  } catch (error) {
+    console.error(`Ignoring unreadable cached plan for group ${id}:`, error);
+    return null;
+  }
 }
 
 function updateCache(id: string, lessons: Lesson[]) {
-  fs.mkdirSync(CACHE_DIR, { recursive: true });
-  fs.writeFileSync(`${CACHE_DIR}/${id}.json`, JSON.stringify(lessons, null, 2));
+  const file = `${CACHE_DIR}/${id}.json`;
+  const tmpFile = `${file}.${crypto.randomUUID()}.tmp`;
+
+  try {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    fs.writeFileSync(tmpFile, JSON.stringify(lessons, null, 2));
+    fs.renameSync(tmpFile, file);
+  } catch (error) {
+    console.error(`Could not cache the plan for group ${id}:`, error);
+  }
 }
 
 function filterLessons(lessons: Lesson[], filters: Filter[]) {
@@ -129,26 +148,18 @@ export async function getLessons(id: string, filters: Filter[]) {
     return filterLessons(cached.lessons, filters);
   }
 
+  let lessons: Lesson[];
   try {
-    const lessons = await fetchLessons(id);
-
-    if (lessons.length) {
-      updateCache(id, lessons);
-      return filterLessons(lessons, filters);
-    }
-
-    if (!cached) {
-      return lessons;
-    }
-
-    console.warn(`planzajec returned no lessons for group ${id}, serving cached plan`);
+    lessons = await fetchLessons(id);
   } catch (error) {
     if (!cached) {
       throw error;
     }
 
     console.error(`Serving cached plan for group ${id}:`, error);
+    return filterLessons(cached.lessons, filters);
   }
 
-  return filterLessons(cached.lessons, filters);
+  updateCache(id, lessons);
+  return filterLessons(lessons, filters);
 }

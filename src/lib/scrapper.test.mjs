@@ -87,6 +87,37 @@ test("blocked request without a cached plan reports the upstream status", async 
   await assert.rejects(getLessons("G1", []), /403/);
 });
 
+test("page without lessons and no cached plan is a failure, not an empty calendar", async () => {
+  respondWith("<html><body>Logowanie</body></html>");
+
+  await assert.rejects(getLessons("G1", []), /no lessons/);
+});
+
+test("corrupt cache file is replaced from planzajec instead of blocking the group", async () => {
+  writeCache("G1", [cachedLesson], 60 * 1000);
+  fs.writeFileSync("cache/G1.json", '[{"name":');
+  respondWith(lessonHtml());
+
+  const lessons = await getLessons("G1", []);
+
+  assert.deepEqual(lessons.map((lesson) => lesson.name), ["AM1"]);
+  assert.equal(JSON.parse(fs.readFileSync("cache/G1.json", "utf8"))[0].name, "AM1");
+});
+
+test("fresh plan is served even when it cannot be written to the cache", async () => {
+  writeCache("G1", [cachedLesson], 60 * 60 * 1000);
+  fs.chmodSync("cache/G1.json", 0o444);
+  fs.chmodSync("cache", 0o555);
+  respondWith(lessonHtml());
+
+  try {
+    const lessons = await getLessons("G1", []);
+    assert.deepEqual(lessons.map((lesson) => lesson.name), ["AM1"]);
+  } finally {
+    fs.chmodSync("cache", 0o755);
+  }
+});
+
 test("cache younger than the TTL is served without asking planzajec", async () => {
   writeCache("G1", [cachedLesson], 60 * 1000);
   respondWith(lessonHtml());

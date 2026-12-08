@@ -5,6 +5,7 @@ import { type Filter, getLessons, type Lesson } from "@/lib/scrapper";
 export const revalidate = 0;
 
 const GROUP_ID = /^[A-Za-z0-9_-]+$/;
+const LESSON_FIELDS = new Set(["name", "type", "teacher", "date", "data"]);
 
 export async function GET(
 	request: NextRequest,
@@ -20,8 +21,13 @@ export async function GET(
 
 	const filters: Filter[] = [];
 	searchParams.forEach((value, key) => {
+		const field = key.replace("!", "");
+		if (!LESSON_FIELDS.has(field)) {
+			return;
+		}
+
 		filters.push({
-			key: key.replace("!", "") as keyof Lesson,
+			key: field as keyof Lesson,
 			value: value,
 			inverted: key.endsWith("!"),
 		});
