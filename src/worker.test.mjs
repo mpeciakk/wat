@@ -184,6 +184,33 @@ test("corrupt stored plan is replaced instead of blocking the group", async () =
   assert.equal(JSON.parse(stored.get(`${origin}/__plan/G1`).body).events.length, 1);
 });
 
+test("a failing cache lookup does not stop a healthy plan from being fetched", async () => {
+  const match = globalThis.caches.default.match;
+  globalThis.caches.default.match = async () => { throw new Error("cache unavailable"); };
+  serve(plan([event]));
+
+  try {
+    assert.equal((await get("/api/calendar/G1")).status, 200);
+  } finally {
+    globalThis.caches.default.match = match;
+  }
+});
+
+test("a 304 renews the stored plan so the outage fallback does not expire", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  serve(plan([event], 'W/"abc"'));
+  await get("/api/calendar/G1");
+  stored.clear();
+
+  t.mock.timers.tick(16 * 60 * 1000);
+  serve(() => new Response(null, { status: 304 }));
+  await get("/api/calendar/G1");
+
+  const renewed = stored.get(`${origin}/__plan/G1`);
+  assert.deepEqual(JSON.parse(renewed.body), { events: [event] });
+  assert.equal(renewed.headers.etag, 'W/"abc"');
+});
+
 test("fresh plan is served even when it cannot be stored", async () => {
   const put = globalThis.caches.default.put;
   globalThis.caches.default.put = async () => { throw new Error("cache unavailable"); };

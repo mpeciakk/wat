@@ -64,13 +64,13 @@ function isPlan(data: unknown): data is Plan {
 }
 
 async function readStored(key: string): Promise<StoredPlan | null> {
-  const response = await caches.default.match(key);
-
-  if (!response) {
-    return null;
-  }
-
   try {
+    const response = await caches.default.match(key);
+
+    if (!response) {
+      return null;
+    }
+
     const data: unknown = await response.json();
     if (isPlan(data)) {
       return { plan: data, etag: response.headers.get("ETag") };
@@ -129,6 +129,7 @@ async function refreshPlan(id: string, key: string) {
     }
 
     if (response.status === 304 && previous) {
+      await store(key, JSON.stringify(previous.plan), previous.etag);
       return remember(previous);
     }
 
